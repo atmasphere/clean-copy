@@ -1,6 +1,84 @@
-// Clean Copy — content script (Safari/iOS compatible)
+// Clean Copy — content script (Chrome + Safari/iOS)
 // Extracts article content using Readability.js, converts to Markdown via Turndown
-// Also provides an in-page reading panel
+// Also provides an in-page reading panel and per-site auto mode.
+//
+// Injected on demand (popup, shortcut), on archive.today pages, and on sites
+// the user has turned auto mode on for. The guard below keeps a second
+// injection into the same page from running everything twice.
+
+(() => {
+if (globalThis.__cleanCopyLoaded) return;
+globalThis.__cleanCopyLoaded = true;
+
+// ── Safe HTML helpers ──────────────────────────────────────────
+// Page and archive HTML is untrusted. Parse it in an inert document (no
+// scripts, no event handlers, no image loads) and only ever write text or
+// sanitized HTML into the page.
+
+function parseInert(html) {
+  return new DOMParser().parseFromString("<!doctype html><body>" + (html || ""), "text/html");
+}
+
+function escapeHTML(str) {
+  return String(str == null ? "" : str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+// Only http(s) and mailto links survive; javascript:, data:, etc. are dropped.
+function safeHref(href) {
+  if (!href) return null;
+  try {
+    const u = new URL(href, window.location.href);
+    return /^(https?:|mailto:)$/.test(u.protocol) ? u.href : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Images: http(s) or inline raster data only.
+function safeSrc(src) {
+  if (!src) return null;
+  if (/^data:image\/(png|jpe?g|gif|webp|avif);/i.test(src)) return src;
+  try {
+    const u = new URL(src, window.location.href);
+    return /^https?:$/.test(u.protocol) ? u.href : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function hostnameOf(url) {
+  try { return new URL(url).hostname; } catch (e) { return ""; }
+}
+
+// Published date: Readability's value, else common meta tags.
+function findPublished(doc, readabilityValue) {
+  if (readabilityValue) return readabilityValue;
+  const sel = [
+    'meta[property="article:published_time"]',
+    'meta[name="article:published_time"]',
+    'meta[itemprop="datePublished"]',
+    'meta[name="date"]',
+    'meta[name="dc.date"]',
+    'meta[name="DC.date.issued"]'
+  ];
+  for (const q of sel) {
+    const el = doc.querySelector(q);
+    if (el && el.getAttribute("content")) return el.getAttribute("content");
+  }
+  const t = doc.querySelector("time[datetime]");
+  return t ? t.getAttribute("datetime") : null;
+}
+
+// ── Settings ───────────────────────────────────────────────────
+// Defaults and storage helpers live in shared.js, injected before this file.
+
+let settings = Object.assign({}, CC_DEFAULTS);
+const settingsReady = ccGetSettings().then(s => { settings = s; return s; });
 
 // ── Clipboard helper (iOS Safari compatible) ─────────────────
 // navigator.clipboard.writeText fails in content scripts on iOS Safari.
@@ -60,6 +138,7 @@ function extractArticle() {
     siteName: article.siteName,
     html: postCleanHTML(article.content),
     excerpt: article.excerpt,
+    published: findPublished(document, article.publishedTime),
     url: window.location.href
   };
 }
@@ -124,7 +203,10 @@ function preCleanDOM(doc) {
     const src = (img.getAttribute("src") || "").toLowerCase();
     const w = parseInt(img.getAttribute("width")) || 0;
     const h = parseInt(img.getAttribute("height")) || 0;
-    if ((w <= 2 && h <= 2) ||
+    // Only treat an image as a tracking pixel when it says it's tiny;
+    // most article images have no width/height attributes at all.
+    const tiny = (img.hasAttribute("width") && w <= 2) || (img.hasAttribute("height") && h <= 2);
+    if (tiny ||
         /doubleclick|googlesyndication|googleadservices|adnxs|criteo|taboola|outbrain|amazon-adsystem|moatads|serving-sys|adroll|pubmatic|rubiconproject|openx|quantserve|scorecardresearch|2mdn\.net|zqtk\.net|adsrvr\.org|adform\.net/.test(src)) {
       img.remove();
     }
@@ -133,8 +215,8 @@ function preCleanDOM(doc) {
 
 // Clean Readability's HTML output (class names are already gone here)
 function postCleanHTML(html) {
-  const container = document.createElement("div");
-  container.innerHTML = html;
+  const doc = parseInert(html);
+  const container = doc.body;
 
   function visibleText(el) {
     return (el.textContent || "").replace(/\u00A0/g, " ").trim();
@@ -162,8 +244,8 @@ function postCleanHTML(html) {
 
     if (INLINE_ALLOWED.has(tag) || BLOCK_ALLOWED.has(tag)) {
       // Allowed — strip all attributes except href (a) and src/alt (img)
-      const href = el.tagName === "A" ? el.getAttribute("href") : null;
-      const src = el.tagName === "IMG" ? el.getAttribute("src") : null;
+      const href = el.tagName === "A" ? safeHref(el.getAttribute("href")) : null;
+      const src = el.tagName === "IMG" ? safeSrc(el.getAttribute("src")) : null;
       const alt = el.tagName === "IMG" ? el.getAttribute("alt") : null;
       while (el.attributes.length > 0) el.removeAttribute(el.attributes[0].name);
       if (href) el.setAttribute("href", href);
@@ -229,7 +311,7 @@ function postCleanHTML(html) {
 
       // Current ends mid-sentence, next starts lowercase
       if (!/[.!?:;"\u201D)\]]$/.test(currText) && /^[a-z]/.test(nextText)) {
-        curr.append(document.createTextNode(" "));
+        curr.append(doc.createTextNode(" "));
         while (next.firstChild) curr.appendChild(next.firstChild);
         next.remove();
         i--; // re-check at same index
@@ -250,8 +332,7 @@ function postCleanHTML(html) {
 
 function looksPaywalled(article) {
   // Heuristic 1: very short extracted body (< 500 chars of visible text)
-  const temp = document.createElement("div");
-  temp.innerHTML = article.html;
+  const temp = parseInert(article.html).body;
   const textLen = (temp.textContent || "").replace(/\s+/g, " ").trim().length;
   if (textLen < 500) return true;
 
@@ -290,13 +371,50 @@ function extractFromArchiveHTML(html) {
     siteName: article.siteName,
     html: postCleanHTML(article.content),
     excerpt: article.excerpt,
+    published: findPublished(doc, article.publishedTime),
     url: window.location.href
   };
 }
 
 // ── Format converters ──────────────────────────────────────────
 
-function articleToMarkdown(article) {
+// YAML double-quoted scalars use JSON string escaping, so JSON.stringify is safe here.
+function yamlString(v) {
+  return JSON.stringify(String(v).replace(/\s+/g, " ").trim());
+}
+
+function isoDate(value) {
+  if (!value) return null;
+  const d = new Date(value);
+  if (isNaN(d.getTime())) return null;
+  return d.toISOString().slice(0, 10);
+}
+
+function localDate(d) {
+  const pad = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+// Obsidian Web Clipper-style properties block.
+function buildFrontmatter(article) {
+  const lines = ["---"];
+  lines.push(`title: ${yamlString(article.title || "Untitled")}`);
+  lines.push(`source: ${yamlString(article.url)}`);
+  if (article.byline) lines.push(`author: ${yamlString(article.byline)}`);
+  const published = isoDate(article.published);
+  if (published) lines.push(`published: ${published}`);
+  else if (article.published) lines.push(`published: ${yamlString(article.published)}`);
+  const site = article.siteName || hostnameOf(article.url);
+  if (site) lines.push(`site: ${yamlString(site)}`);
+  lines.push(`captured: ${localDate(new Date())}`);
+  if (article.excerpt) lines.push(`description: ${yamlString(article.excerpt)}`);
+  lines.push("tags:", "  - clippings");
+  lines.push("---");
+  return lines.join("\n");
+}
+
+function articleToMarkdown(article, opts) {
+  const withFrontmatter = opts && "frontmatter" in opts ? opts.frontmatter : settings.frontmatter;
   const turndown = new TurndownService({
     headingStyle: "atx",
     codeBlockStyle: "fenced",
@@ -308,19 +426,20 @@ function articleToMarkdown(article) {
   });
 
   const body = turndown.turndown(article.html);
-  const parts = [`# ${article.title}`];
-  if (article.byline) parts.push(`*${article.byline}*`);
-  if (article.siteName || article.url) {
-    const source = article.siteName || new URL(article.url).hostname;
-    parts.push(`Source: [${source}](${article.url})`);
+  const parts = [];
+  if (withFrontmatter) parts.push(buildFrontmatter(article), "");
+  parts.push(`# ${article.title}`);
+  if (!withFrontmatter) {
+    if (article.byline) parts.push(`*${article.byline}*`);
+    const source = article.siteName || hostnameOf(article.url);
+    if (source) parts.push(`Source: [${source}](${article.url})`);
   }
   parts.push("", body);
   return parts.join("\n");
 }
 
 function articleToPlainText(article) {
-  const temp = document.createElement("div");
-  temp.innerHTML = article.html;
+  const temp = parseInert(article.html).body;
   temp.querySelectorAll("img, script, style, figure, figcaption").forEach(el => el.remove());
   const text = temp.textContent || temp.innerText || "";
   const cleaned = text.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
@@ -614,35 +733,54 @@ function getOrCreatePanel() {
   const themes = ["", "dark", "sepia"];
   const themeIcons = ["\u263C", "\u263D", "\u263E"]; // ☼ ☽ ☾
   const themeTitles = ["Light theme", "Dark theme", "Sepia theme"];
-  let themeIdx = 0;
+  let themeIdx = Math.max(0, themes.indexOf(settings.theme || ""));
   const themeBtn = root.querySelector(".theme-btn");
-  themeBtn.addEventListener("click", () => {
-    themeIdx = (themeIdx + 1) % themes.length;
+  function applyTheme() {
     panelEl.className = "panel " + themes[themeIdx];
     themeBtn.textContent = themeIcons[themeIdx];
     themeBtn.title = themeTitles[themeIdx];
+  }
+  themeBtn.addEventListener("click", () => {
+    themeIdx = (themeIdx + 1) % themes.length;
+    applyTheme();
+    ccSetSettings({ theme: themes[themeIdx] });
   });
 
   // Font size
   const sizes = ["size-small", "size-medium", "size-large", "size-xlarge"];
-  let sizeIdx = 1;
+  let sizeIdx = Math.min(sizes.length - 1, Math.max(0, Number(settings.sizeIdx) || 0));
   function applySize() {
     contentEl.className = contentEl.className.replace(/size-\w+/g, "").trim() + " " + sizes[sizeIdx];
   }
   root.querySelector(".size-down").addEventListener("click", () => {
-    if (sizeIdx > 0) { sizeIdx--; applySize(); }
+    if (sizeIdx > 0) { sizeIdx--; applySize(); ccSetSettings({ sizeIdx }); }
   });
   root.querySelector(".size-up").addEventListener("click", () => {
-    if (sizeIdx < sizes.length - 1) { sizeIdx++; applySize(); }
+    if (sizeIdx < sizes.length - 1) { sizeIdx++; applySize(); ccSetSettings({ sizeIdx }); }
   });
 
   // Font family
-  root.querySelector(".font-select").addEventListener("change", (e) => {
+  const fontSelect = root.querySelector(".font-select");
+  function applyFont(value) {
     contentEl.className = contentEl.className.replace(/font-\w+/g, "").trim();
-    if (e.target.value !== "sans") {
-      contentEl.classList.add("font-" + e.target.value);
-    }
+    if (value !== "sans") contentEl.classList.add("font-" + value);
+  }
+  fontSelect.addEventListener("change", (e) => {
+    applyFont(e.target.value);
+    ccSetSettings({ fontFamily: e.target.value });
   });
+
+  // Restore saved look
+  applyTheme();
+  applySize();
+  if (["sans", "serif", "mono"].includes(settings.fontFamily)) {
+    fontSelect.value = settings.fontFamily;
+    applyFont(settings.fontFamily);
+  }
+  if (!IS_MOBILE && settings.panelWidth) {
+    const w = Math.min(PANEL_MAX_WIDTH, Math.max(PANEL_MIN_WIDTH, Number(settings.panelWidth)));
+    panel.style.width = w + "px";
+  }
 
   function showToast(msg) {
     toastEl.textContent = msg;
@@ -688,6 +826,8 @@ function getOrCreatePanel() {
 
       const onMouseUp = () => {
         isResizing = false;
+        const w = parseInt(panel.style.width, 10);
+        if (w) ccSetSettings({ panelWidth: w });
         panel.classList.remove("resizing");
         resizeHandle.classList.remove("active");
         document.removeEventListener("mousemove", onMouseMove);
@@ -723,15 +863,16 @@ function showReadingPanel() {
   panel._articleData = article;
 
   const metaParts = [];
-  if (article.byline) metaParts.push(article.byline);
-  if (article.siteName) metaParts.push(article.siteName);
-  metaParts.push(`<a href="${article.url}" target="_blank">${new URL(article.url).hostname}</a>`);
+  if (article.byline) metaParts.push(escapeHTML(article.byline));
+  if (article.siteName) metaParts.push(escapeHTML(article.siteName));
+  const pageHref = safeHref(article.url);
+  if (pageHref) metaParts.push(`<a href="${escapeHTML(pageHref)}" target="_blank" rel="noopener">${escapeHTML(hostnameOf(pageHref))}</a>`);
 
   const isPaywalled = looksPaywalled(article);
 
   const existingClasses = contentEl.className;
   contentEl.innerHTML = `
-    <h1 class="title">${article.title}</h1>
+    <h1 class="title">${escapeHTML(article.title)}</h1>
     <div class="meta">${metaParts.join(" \u00B7 ")}</div>
     ${isPaywalled ? `
       <div class="archive-prompt">
@@ -758,6 +899,15 @@ function showReadingPanel() {
 
 // Archive fetch — resilient to background script death on iOS.
 // If sendMessage fails (background is dead), fall back to manual links.
+// Only link to archive.today mirrors, never to an arbitrary URL from a response.
+function archiveLink(url) {
+  const href = safeHref(url);
+  const host = hostnameOf(href || "");
+  const ok = href && ARCHIVE_DOMAINS.some(d => host === d || host.endsWith("." + d));
+  if (!ok) return "";
+  return `<a href="${escapeHTML(href)}" target="_blank" rel="noopener" style="color:var(--link)">Open in archive.today</a>`;
+}
+
 async function loadFromArchive(panel, contentEl, metaParts) {
   const url = window.location.href;
 
@@ -793,7 +943,7 @@ async function loadFromArchive(panel, contentEl, metaParts) {
   if (!article) {
     const prompt = contentEl.querySelector(".archive-prompt");
     if (prompt) {
-      prompt.innerHTML = `<p>Found an archived version but couldn't extract the article.</p><div class="archive-note"><a href="${result.finalUrl}" target="_blank" style="color:var(--link)">Open in archive.today</a></div>`;
+      prompt.innerHTML = `<p>Found an archived version but couldn't extract the article.</p><div class="archive-note">${archiveLink(result.finalUrl)}</div>`;
     }
     return;
   }
@@ -803,7 +953,7 @@ async function loadFromArchive(panel, contentEl, metaParts) {
 
   const existingClasses = contentEl.className;
   contentEl.innerHTML = `
-    <h1 class="title">${article.title}</h1>
+    <h1 class="title">${escapeHTML(article.title)}</h1>
     <div class="meta">${metaParts.join(" \u00B7 ")} · <span style="color:var(--link)">via archive.today</span></div>
     <div class="body">${article.html}</div>
   `;
@@ -953,31 +1103,191 @@ if (isArchivePage()) {
   setTimeout(() => observer.disconnect(), 60000);
 }
 
-// ── Message listener ───────────────────────────────────────────
+// ── Toast on the page (used by the copy shortcut) ─────────────
 
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  if (request.action === "extract") {
+function showPageToast(msg) {
+  const host = document.createElement("div");
+  const shadow = host.attachShadow({ mode: "open" });
+  const el = document.createElement("div");
+  el.textContent = msg;
+  el.style.cssText =
+    "position:fixed;top:20px;right:20px;z-index:2147483647;padding:12px 20px;" +
+    "background:#1a1a2e;color:#fff;border-radius:8px;font:14px/1.4 system-ui,sans-serif;" +
+    "box-shadow:0 4px 12px rgba(0,0,0,.3);transition:opacity .3s";
+  shadow.appendChild(el);
+  document.documentElement.appendChild(host);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    setTimeout(() => host.remove(), 300);
+  }, 1500);
+}
+
+// ── Auto mode ──────────────────────────────────────────────────
+// On sites the user turned on, wait for the page to finish loading and
+// settle, extract the article from what's on the page, and keep Markdown
+// (with frontmatter) ready so copying is instant. Reads only the page as
+// the browser shows it.
+
+// Fire-and-forget message; the background may be asleep or (on iOS) gone.
+function notifyBackground(msg) {
+  try {
+    const p = chrome.runtime.sendMessage(msg);
+    if (p && typeof p.catch === "function") p.catch(() => {});
+  } catch (e) { /* extension context gone */ }
+}
+
+const auto = { url: null, article: null, markdown: null, running: false };
+
+function siteKey(hostname) {
+  return ccSiteKey(hostname || window.location.hostname);
+}
+
+function autoConfig() {
+  const sites = settings.autoSites || {};
+  return sites[siteKey()] || null;
+}
+
+function whenSettled(quietMs, maxMs) {
+  return new Promise(resolve => {
+    let quiet, cap;
+    const done = () => {
+      observer.disconnect();
+      clearTimeout(quiet);
+      clearTimeout(cap);
+      resolve();
+    };
+    const observer = new MutationObserver(() => {
+      clearTimeout(quiet);
+      quiet = setTimeout(done, quietMs);
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    quiet = setTimeout(done, quietMs);
+    cap = setTimeout(done, maxMs);
+  });
+}
+
+function visibleTextLength(html) {
+  return (parseInert(html).body.textContent || "").replace(/\s+/g, " ").trim().length;
+}
+
+async function runAuto(force) {
+  const cfg = autoConfig();
+  if (!cfg || auto.running) return;
+  if (!force && auto.url === window.location.href && auto.markdown) return;
+  auto.running = true;
+  try {
+    if (document.readyState !== "complete") {
+      await new Promise(r => window.addEventListener("load", r, { once: true }));
+    }
+    await whenSettled(1200, 8000);
     const article = extractArticle();
-    if (!article) {
-      sendResponse({ error: "Could not extract article from this page." });
+    if (!article || visibleTextLength(article.html) < 200) {
+      auto.url = window.location.href;
+      auto.article = auto.markdown = null;
+      notifyBackground({ action: "auto-clear" });
       return;
     }
-
-    let content;
-    if (request.format === "markdown") {
-      content = articleToMarkdown(article);
-    } else if (request.format === "html") {
-      content = article.html;
-    } else {
-      content = articleToPlainText(article);
+    auto.url = window.location.href;
+    auto.article = article;
+    auto.markdown = articleToMarkdown(article);
+    notifyBackground({ action: "auto-ready" });
+    if (cfg.openPanel) {
+      const panel = document.getElementById(PANEL_ID);
+      if (!panel || panel.classList.contains("hidden")) showReadingPanel();
     }
-    sendResponse({ content, title: article.title, format: request.format });
+  } finally {
+    auto.running = false;
+  }
+}
+
+function cachedArticle() {
+  return auto.article && auto.url === window.location.href ? auto.article : null;
+}
+
+function startAutoWatch() {
+  if (startAutoWatch.started) return;
+  startAutoWatch.started = true;
+  runAuto();
+  // Single-page sites change the URL without a reload; re-run when it moves.
+  let lastHref = window.location.href;
+  setInterval(() => {
+    if (window.location.href !== lastHref && autoConfig()) {
+      lastHref = window.location.href;
+      auto.article = auto.markdown = null;
+      notifyBackground({ action: "auto-clear" });
+      runAuto(true);
+    }
+  }, 1500);
+}
+
+settingsReady.then(() => {
+  if (!isArchivePage() && autoConfig()) startAutoWatch();
+});
+
+if (chrome.storage && chrome.storage.onChanged) {
+  chrome.storage.onChanged.addListener((changes) => {
+    for (const [key, { newValue }] of Object.entries(changes)) {
+      if (key in CC_DEFAULTS) settings[key] = newValue === undefined ? CC_DEFAULTS[key] : newValue;
+    }
+    if (changes.autoSites && !isArchivePage() && autoConfig()) startAutoWatch();
+    if (changes.frontmatter && auto.article) auto.markdown = articleToMarkdown(auto.article);
+  });
+}
+
+// ── Message listener ───────────────────────────────────────────
+
+function formatArticle(article, format) {
+  if (format === "markdown") {
+    const cached = cachedArticle();
+    if (cached === article && auto.markdown) return auto.markdown;
+    return articleToMarkdown(article);
+  }
+  if (format === "html") return article.html;
+  return articleToPlainText(article);
+}
+
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (request.action === "ping") {
+    sendResponse({ ok: true });
+    return;
+  }
+
+  if (request.action === "extract" || request.action === "copy") {
+    settingsReady.then(() => {
+      const article = cachedArticle() || extractArticle();
+      if (!article) {
+        if (request.action === "copy") showPageToast("Couldn't find an article on this page");
+        sendResponse({ error: "Could not extract article from this page." });
+        return;
+      }
+      const content = formatArticle(article, request.format || "markdown");
+      if (request.action === "copy") {
+        copyToClipboard(content)
+          .then(() => { showPageToast("Copied clean article"); sendResponse({ ok: true }); })
+          .catch(err => { showPageToast("Copy failed"); sendResponse({ error: String(err) }); });
+      } else {
+        sendResponse({ content, title: article.title, format: request.format });
+      }
+    });
+    return true;
   }
 
   if (request.action === "toggle-reader") {
-    toggleReadingPanel();
-    sendResponse({ ok: true });
+    settingsReady.then(() => {
+      toggleReadingPanel();
+      sendResponse({ ok: true });
+    });
+    return true;
   }
 
-  return true;
+  if (request.action === "auto-start") {
+    settingsReady.then(() => ccGetSettings()).then(s => {
+      settings = s;
+      if (autoConfig()) { startAutoWatch(); runAuto(true); }
+      sendResponse({ ok: true });
+    });
+    return true;
+  }
 });
+
+})();

@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #1a1a2e;
+      color: #e0e0e0;
+      padding: 16px;
+      min-width: 280px;
+    }
+    h1 {
+      font-size: 15px;
+      font-weight: 600;
+      margin-bottom: 12px;
+      color: #fff;
+    }
+    .btn {
+      display: block;
+      width: 100%;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+      border: 1px solid rgba(255,255,255,.12);
+      border-radius: 8px;
+      background: #16213e;
+      color: #e0e0e0;
+      font-size: 13px;
+      cursor: pointer;
+      text-align: left;
+      -webkit-tap-highlight-color: transparent;
+      -webkit-appearance: none;
+      touch-action: manipulation;
+    }
+    .btn:hover { background: #0f3460; }
+    .btn:active { background: #1a5276; }
+    .btn.primary { background: #0f3460; border-color: rgba(255,255,255,.18); font-weight: 600; }
+    .btn .shortcut { float: right; font-size: 11px; color: #888; margin-top: 1px; }
+    .btn-row { display: flex; gap: 8px; }
+    .btn-row .btn { flex: 1; text-align: center; margin-bottom: 0; }
+    .options { margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,.1); }
+    .option { display: flex; align-items: center; gap: 8px; font-size: 12.5px; margin-bottom: 8px; cursor: pointer; }
+    .option input { width: 15px; height: 15px; accent-color: #6fb3d2; }
+    .option.sub { margin-left: 23px; color: #bbb; }
+    .option .site { color: #fff; font-weight: 600; }
+    .hint { font-size: 11px; color: #888; margin: -4px 0 8px 23px; }
+    .hidden { display: none !important; }
+    .status { margin-top: 8px; font-size: 12px; color: #888; min-height: 16px; }
+    .status.success { color: #4caf50; }
+    .status.error { color: #ef5350; }
+
+    /* Touch layout (iOS / Android) */
+    body.mobile { padding: 20px; }
+    body.mobile h1 { font-size: 17px; margin-bottom: 16px; }
+    body.mobile .btn { padding: 14px 16px; font-size: 16px; border-radius: 10px; text-align: center; margin-bottom: 10px; }
+    body.mobile .btn .shortcut { display: none; }
+    body.mobile .btn-row .btn { font-size: 14px; padding: 12px 8px; }
+    body.mobile .option { font-size: 15px; }
+    body.mobile .option input { width: 20px; height: 20px; }
+  </style>
+</head>
+<body>
+  <h1>Clean Copy</h1>
+  <button class="btn primary" id="read-clean">
+    Read Clean
+    <span class="shortcut">⌥⇧R</span>
+  </button>
+  <button class="btn" id="copy-md">
+    Copy as Markdown
+    <span class="shortcut">⌥⇧C</span>
+  </button>
+  <div class="btn-row">
+    <button class="btn" id="copy-text">Plain Text</button>
+    <button class="btn" id="copy-html">Clean HTML</button>
+  </div>
+
+  <div class="options">
+    <label class="option">
+      <input type="checkbox" id="opt-frontmatter">
+      Add frontmatter to Markdown
+    </label>
+    <div id="auto-section" class="hidden">
+      <label class="option">
+        <input type="checkbox" id="opt-auto">
+        <span>Auto mode on <span class="site" id="site-name"></span></span>
+      </label>
+      <div class="hint" id="auto-hint">Gets Markdown ready as soon as pages on this site load.</div>
+      <label class="option sub hidden" id="auto-open-row">
+        <input type="checkbox" id="opt-auto-open">
+        Open the reader automatically
+      </label>
+    </div>
+  </div>
+
+  <div class="status" id="status"></div>
+  <script src="shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

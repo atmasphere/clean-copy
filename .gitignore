@@ -3,3 +3,5 @@
 *.crx
 *.pem
 xcode/
+dist/
+node_modules/
